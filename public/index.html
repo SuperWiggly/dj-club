@@ -26,7 +26,12 @@
     <div id="topbar">
       <span id="count">0 in the club</span>
       <button id="crowdBtn" class="pill" hidden>Crowd</button>
+      <button id="soundBtn" class="pill" hidden></button>
+      <button id="lightsBtn" class="pill" hidden>Lights</button>
+      <button id="flashBtn" class="pill" title="Turn strobe flashing into a gentle pulse"></button>
     </div>
+    <!-- What's playing, set from the light desk -->
+    <div id="nowPlaying" hidden><span class="live">Live</span><span id="npDj"></span><span id="npTrack"></span><span id="npBpm"></span></div>
     <div id="toast" role="status" hidden></div>
     <div id="actions">
       <div id="dances"></div>
@@ -40,6 +45,37 @@
       <div class="panel-head"><span id="djName"></span><button id="djClose" class="x" aria-label="Close">✕</button></div>
       <button id="djStage" class="opt"></button>
       <button id="djVip" class="opt"></button>
+      <button id="djLights" class="opt"></button>
+    </div>
+
+    <!-- DJ and light operators: the light desk -->
+    <div id="desk" class="panel" hidden>
+      <div class="panel-head"><span>Light desk</span><button id="deskClose" class="x" aria-label="Close">✕</button></div>
+      <div class="desk-label">Look</div>
+      <div id="deskLooks" class="desk-row"></div>
+      <div class="desk-label">Color</div>
+      <div id="deskColors" class="desk-row"><input id="deskPicker" type="color" title="Pick any color" /></div>
+      <div class="desk-label">Beam lights</div>
+      <div id="deskBeams" class="desk-row"></div>
+      <div class="desk-label">Beam color</div>
+      <div id="deskBeamColors" class="desk-row"></div>
+      <div class="desk-row big">
+        <button id="deskStrobe" class="desk-btn">Strobe</button>
+        <button id="deskDrop" class="desk-btn drop">Drop</button>
+      </div>
+      <div class="desk-label">Speed</div>
+      <div id="deskSpeed" class="desk-row"></div>
+      <div class="desk-label">Tempo</div>
+      <div class="desk-row">
+        <input id="deskBpm" type="number" min="60" max="200" step="0.1" inputmode="decimal" />
+        <span class="unit">BPM</span>
+        <button id="deskTap" class="desk-btn">Tap on the beat</button>
+      </div>
+      <div class="desk-label">Now playing</div>
+      <form id="deskTrackForm" class="desk-row">
+        <input id="deskTrack" maxlength="80" placeholder="Track or set name" />
+        <button class="desk-btn" type="submit">Show</button>
+      </form>
     </div>
 
     <!-- DJ only: everyone in the club -->
@@ -60,6 +96,7 @@
         <button id="guestJoin" class="big">Join as guest</button>
       </div>
       <p id="error" role="alert"></p>
+      <p id="twitchTip" class="tip" hidden></p>
     </div>
   </div>
 

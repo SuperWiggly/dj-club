@@ -1,9 +1,19 @@
 import * as THREE from 'three';
 import { RoomEnvironment } from 'three/addons/environments/RoomEnvironment.js';
+import { EffectComposer } from 'three/addons/postprocessing/EffectComposer.js';
+import { RenderPass } from 'three/addons/postprocessing/RenderPass.js';
+import { UnrealBloomPass } from 'three/addons/postprocessing/UnrealBloomPass.js';
+import { OutputPass } from 'three/addons/postprocessing/OutputPass.js';
+import { Reflector } from 'three/addons/objects/Reflector.js';
 
 const $ = (id) => document.getElementById(id);
 const config = await fetch('/config.json').then((r) => r.json());
-const BPM = 124; // lights pulse to this tempo (not synced to the real music yet)
+// The light show. The DJ or a light operator changes it from the light desk; the server sends it to everyone.
+let lights = { look: 'rainbow', color: '#ff2bd6', beams: 'fan', beamColor: '#ffffff', strobe: false, speed: 1, bpm: 124, beatAt: Date.now(), drop: 0, track: '' };
+let clockOffset = 0; // server time minus this computer's time
+const serverNow = () => Date.now() + clockOffset;
+const currentBeat = () => Math.max(0, ((serverNow() - lights.beatAt) / 60000) * lights.bpm);
+const DROP_BEATS = 16; // how long a drop lasts
 const FONT = '"Chakra Petch", system-ui, sans-serif';
 
 // ---------------------------------------------------------------- login
@@ -27,6 +37,11 @@ if (hash.get('access_token')) {
 if (config.channel) $('subtitle').textContent = `Come dance while ${config.channel} plays live.`;
 if (config.clientId) $('twitchLogin').hidden = false;
 if (config.allowGuests) $('guestBox').hidden = false;
+// The club plays its own copy of the stream, which Twitch doesn't count as a view.
+if (config.streamUrl && config.channel) {
+  $('twitchTip').innerHTML = `Keep <a href="https://twitch.tv/${config.channel}" target="_blank" rel="noopener">twitch.tv/${config.channel}</a> open in another tab so you count as a viewer.`;
+  $('twitchTip').hidden = false;
+}
 if (!config.clientId && !config.allowGuests) $('error').textContent = 'Login is not set up yet.';
 
 $('twitchLogin').onclick = () => {
@@ -63,13 +78,18 @@ function onMessage(m) {
     case 'welcome':
       me = m.you;
       for (const p of m.players) addAvatar(p);
+      setLights(m.lights, m.now);
       local.x = me.x; local.z = me.z; local.ry = me.isDj ? 0 : me.ry;
       $('crowdBtn').hidden = !me.isDj;
+      $('lightsBtn').hidden = !me.lights;
       // The DJ looks out at the crowd; everyone else looks toward the booth.
       camYaw = me.isDj ? Math.PI : 0;
       enterClub();
+      // Clicking Join counts as permission for sound (logging in through Twitch reloads the page, so it doesn't).
+      if (navigator.userActivation?.isActive) wantSound = true;
+      updateSound();
       break;
-    case 'join': addAvatar(m.p); break;
+    case 'join': addAvatar(m.p); if (m.p.isDj) renderNowPlaying(); break;
     case 'leave':
       avatars.get(m.id)?.dispose(); avatars.delete(m.id); updateCount();
       if (djMenuFor === m.id) closeDjMenu();
@@ -83,14 +103,20 @@ function onMessage(m) {
       }
       break;
     case 'dance': avatars.get(m.id)?.setDance(m.d); break;
+    case 'lights': setLights(m.lights, m.now); break;
     case 'emote': avatars.get(m.id)?.emote(m.e); break;
     case 'perms': {
       const a = avatars.get(m.id);
-      if (a) a.setPerms(m.stage, m.vip);
+      if (a) a.setPerms(m.stage, m.vip, m.lights);
       if (m.id === me?.id) {
-        me.stage = m.stage; me.vip = m.vip;
-        const what = m.perm === 'stage' ? 'on stage' : 'into the green room';
-        toast(m.on ? `The DJ invited you ${what}` : `The DJ took back your access ${m.perm === 'stage' ? 'to the stage' : 'to the green room'}`);
+        me.stage = m.stage; me.vip = m.vip; me.lights = m.lights;
+        $('lightsBtn').hidden = !me.lights;
+        if (!me.lights) $('desk').hidden = true;
+        if (m.perm === 'lights') toast(m.on ? 'The DJ handed you the lights. Tap Lights to run the show.' : 'The DJ took the lights back');
+        else {
+          const what = m.perm === 'stage' ? 'on stage' : 'into the green room';
+          toast(m.on ? `The DJ invited you ${what}` : `The DJ took back your access ${m.perm === 'stage' ? 'to the stage' : 'to the green room'}`);
+        }
       }
       if (djMenuFor === m.id) openDjMenu(m.id);
       renderCrowd();
@@ -133,10 +159,16 @@ function updateCount() {
 const canvas = $('scene');
 const renderer = new THREE.WebGLRenderer({ canvas, antialias: true, alpha: true });
 renderer.setPixelRatio(Math.min(devicePixelRatio, 2));
-renderer.setClearColor(0x000000, 0);
+renderer.setClearColor(0x030304, 1);
 
 const scene = new THREE.Scene();
-scene.fog = new THREE.Fog(0x030304, 18, 45);
+const BASE_FOG = new THREE.Color(0x030304);
+scene.fog = new THREE.Fog(0x030304, 26, 70);
+scene.background = scene.fog.color; // the haze color is also what you see in the dark
+
+// Glow (bloom) makes lasers and lights look bright and hazy. It's heavy, so phones skip it.
+const lowPower = matchMedia('(pointer: coarse)').matches || new URLSearchParams(location.search).has('nobloom');
+let composer = null, bloom = null;
 // A soft studio reflection so black chrome actually looks like chrome.
 const pmrem = new THREE.PMREMGenerator(renderer);
 scene.environment = pmrem.fromScene(new RoomEnvironment(), 0.04).texture;
@@ -148,11 +180,14 @@ function resize() {
   camera.aspect = w / h;
   camera.fov = w < h ? 75 : 60;
   camera.updateProjectionMatrix();
+  composer?.setSize(w, h);
 }
 addEventListener('resize', resize);
 resize();
 
-scene.add(new THREE.HemisphereLight(0xb8bcc8, 0x050506, 0.5));
+const hemi = new THREE.HemisphereLight(0xb8bcc8, 0x050506, 0.5);
+scene.add(hemi);
+const HEMI_SKY = new THREE.Color(0xb8bcc8);
 const keyLight = new THREE.DirectionalLight(0xffffff, 0.5);
 keyLight.position.set(4, 10, 8);
 scene.add(keyLight);
@@ -160,7 +195,7 @@ scene.add(keyLight);
 const { room, stage, vip, door } = config;
 const W = room.maxX - room.minX + 2, D = room.maxZ - room.minZ + 2;
 const CX = (room.maxX + room.minX) / 2, CZ = (room.maxZ + room.minZ) / 2;
-const H = 9;
+const H = 16; // ceiling height: tall, so lights on the trusses can shine down and up
 const BACK_Z = room.minZ - 1;
 const VIP_H = 4.8;
 const VIP_BOX = { minX: vip.minX - 0.6, maxX: vip.maxX + 1.1, minZ: vip.minZ - 1.1, maxZ: BACK_Z };
@@ -305,24 +340,24 @@ function line(w, x, y, z, ry) {
   m.rotation.y = ry;
   scene.add(m);
 }
-for (const y of [1.2, 7.6]) {
+for (const y of [1.2, 8.4, 15.2]) {
   line(D, room.minX - 0.97, y, CZ, Math.PI / 2);
   line(D, room.maxX + 0.97, y, CZ, Math.PI / 2);
   line(W, CX, y, room.maxZ + 0.97, 0);
 }
 // Sigils on the walls
-[-6, 2, 10].forEach((z, i) => {
-  decal(11 + i, 5.5, room.minX - 0.95, 4.4, z, Math.PI / 2, '#d7dbe4');
-  decal(21 + i, 5.5, room.maxX + 0.95, 4.4, z, -Math.PI / 2, '#d7dbe4');
+[-4, 6, 16].forEach((z, i) => {
+  decal(11 + i, 7, room.minX - 0.95, 4.6, z, Math.PI / 2, '#d7dbe4');
+  decal(21 + i, 7, room.maxX + 0.95, 4.6, z, -Math.PI / 2, '#d7dbe4');
 });
-decal(31, 6, -9.5, 4.6, BACK_Z + 0.02, 0, '#d7dbe4', 0.4);
-decal(32, 5, 11.8, 5.2, BACK_Z + 0.02, 0, '#d7dbe4', 0.4);
-decal(33, 7, 0, 4.5, room.maxZ + 0.95, Math.PI, '#d7dbe4', 0.35);
+decal(31, 7, -13, 5, BACK_Z + 0.02, 0, '#d7dbe4', 0.4);
+decal(32, 6, 15.5, 5.6, BACK_Z + 0.02, 0, '#d7dbe4', 0.4);
+decal(33, 9, 0, 5, room.maxZ + 0.95, Math.PI, '#d7dbe4', 0.35);
 
 // Light-up dance floor tiles
 const TILE = 2;
 const tiles = [];
-for (let x = -7; x <= 7; x += TILE) for (let z = -3; z <= 9; z += TILE) tiles.push([x, z]);
+for (let x = -11; x <= 11; x += TILE) for (let z = -3; z <= 15; z += TILE) tiles.push([x, z]);
 const tileMesh = new THREE.InstancedMesh(
   new THREE.BoxGeometry(TILE * 0.94, 0.04, TILE * 0.94),
   new THREE.MeshBasicMaterial({ color: 0xffffff }),
@@ -382,9 +417,9 @@ mixer.position.set(0, 1.13, 0);
 booth.add(mixer);
 
 // ---- Big screen behind the booth.
-// Twitch only plays its player when it's flat on the page and not covered, so the stream itself
-// plays in a corner window (see #player), and this screen shows live visuals instead.
-const SCREEN_W = 12, SCREEN_H = 6.75, SCREEN_Y = 5.5, SCREEN_Z = BACK_Z + 0.05;
+// When the club's own copy of the stream is live, it plays right on this screen (see startClubStream).
+// Otherwise it shows visuals, with the flat Twitch player laid over it (see #player).
+const SCREEN_W = 16, SCREEN_H = 9, SCREEN_Y = 6.4, SCREEN_Z = BACK_Z + 0.05;
 const screenCanvas = document.createElement('canvas');
 screenCanvas.width = 1024; screenCanvas.height = 576;
 const screenCtx = screenCanvas.getContext('2d');
@@ -462,6 +497,163 @@ function startTwitchPlayer() {
 }
 if (!config.channel) $('player').hidden = true;
 
+// ---- The club's own copy of the stream (STREAM_URL), drawn onto the 3D screen as a video texture.
+// OBS sends a second copy to our media server. Unlike Twitch's player, we're allowed to read this
+// video's pixels, so it can sit in 3D with real perspective. Two ways to receive it:
+//  - WebRTC (about 1 s behind the DJ). The server converts the sound to Opus for it at /clubrtc.
+//  - HLS (a few seconds behind) at /club, for networks that block WebRTC.
+let clubVideo = null, videoLive = false, wantSound = false, streamMode = '';
+let soundOff = false; // you muted it yourself, so taps elsewhere don't turn it back on
+function startClubStream() {
+  if (!config.streamUrl) return;
+  const base = new URL(config.streamUrl).origin;
+  const v = document.createElement('video');
+  Object.assign(v, { muted: true, playsInline: true, autoplay: true, crossOrigin: 'anonymous' });
+  v.setAttribute('playsinline', '');
+  v.style.cssText = 'position:fixed;width:1px;height:1px;opacity:0;pointer-events:none';
+  document.body.append(v);
+  clubVideo = v;
+  const videoTex = new THREE.VideoTexture(v);
+  videoTex.colorSpace = THREE.SRGBColorSpace;
+
+  let hls = null, pc = null, rtcBlocked = false, retry = null, lastTime = -1, stuckFor = 0;
+  const goLive = () => {
+    if (videoLive) return;
+    videoLive = true;
+    screen.material.map = videoTex;
+    screen.material.needsUpdate = true;
+    try { twitchPlayer?.pause(); } catch {} // no need for both
+    updateSound();
+  };
+  const stop = () => {
+    if (hls) { hls.destroy(); hls = null; }
+    if (pc) { pc.close(); pc = null; }
+    v.srcObject = null;
+    v.removeAttribute('src'); v.load();
+  };
+  const goOffline = (wait = 10000) => {
+    stop();
+    if (videoLive) {
+      videoLive = false;
+      screen.material.map = screenTex;
+      screen.material.needsUpdate = true;
+      try { twitchPlayer?.play(); } catch {}
+      updateSound();
+    }
+    clearTimeout(retry);
+    retry = setTimeout(load, wait); // check again in 10 s
+  };
+
+  async function loadWebRTC() {
+    streamMode = 'webrtc';
+    const conn = (pc = new RTCPeerConnection());
+    conn.addTransceiver('video', { direction: 'recvonly' });
+    conn.addTransceiver('audio', { direction: 'recvonly' });
+    const media = new MediaStream();
+    conn.ontrack = (e) => media.addTrack(e.track);
+    await conn.setLocalDescription(await conn.createOffer());
+    // Send the offer once our network addresses are gathered (or after 2 s).
+    await new Promise((done) => {
+      if (conn.iceGatheringState === 'complete') return done();
+      conn.addEventListener('icegatheringstatechange', () => conn.iceGatheringState === 'complete' && done());
+      setTimeout(done, 2000);
+    });
+    const res = await fetch(`${base}/clubrtc/whep`, {
+      method: 'POST', headers: { 'Content-Type': 'application/sdp' }, body: conn.localDescription.sdp,
+    });
+    if (pc !== conn) return;
+    if (res.status === 404) {
+      // No WebRTC copy. If the server's sound converter is down but the stream itself is up, use HLS this time.
+      stop();
+      const hlsUp = await fetch(`${base}/club/index.m3u8`).then((r) => r.ok, () => false);
+      return hlsUp ? loadHlsScript() : goOffline(); // otherwise the DJ isn't sending the club copy right now
+    }
+    if (!res.ok) throw new Error('WebRTC answer ' + res.status);
+    await conn.setRemoteDescription({ type: 'answer', sdp: await res.text() });
+    // WebRTC that never shows a picture (a network that blocks it, or video WebRTC can't carry):
+    // switch to HLS. WebRTC that drops after playing: the stream ended.
+    const giveUp = () => {
+      if (pc !== conn) return;
+      if (videoLive) return goOffline();
+      rtcBlocked = true;
+      goOffline(0);
+    };
+    conn.addEventListener('connectionstatechange', () => {
+      const state = conn.connectionState;
+      if (state === 'failed' || state === 'closed' || (state === 'disconnected' && !videoLive)) giveUp();
+    });
+    setTimeout(() => !videoLive && giveUp(), 8000);
+    v.srcObject = media;
+    v.play().catch(() => {});
+  }
+
+  function loadHls() {
+    streamMode = 'hls';
+    const url = `${base}/club/index.m3u8`;
+    if (window.Hls?.isSupported()) {
+      hls = new Hls({ liveSyncDurationCount: 2, manifestLoadingMaxRetry: 1, levelLoadingMaxRetry: 2 });
+      // HLS stopped too: the stream is off. Try WebRTC again first next time.
+      hls.on(Hls.Events.ERROR, (_, d) => { if (d.fatal) { rtcBlocked = false; goOffline(); } });
+      hls.loadSource(url);
+      hls.attachMedia(v);
+    } else if (v.canPlayType('application/vnd.apple.mpegurl')) {
+      v.src = url; // Safari and iPhones play HLS natively
+    } else return goOffline();
+    v.play().catch(() => {});
+  }
+
+  let hlsReady = null;
+  function load() {
+    lastTime = -1; stuckFor = 0;
+    if (!rtcBlocked && window.RTCPeerConnection) {
+      return loadWebRTC().catch((err) => { console.warn('WebRTC:', err); rtcBlocked = true; goOffline(0); });
+    }
+    loadHlsScript();
+  }
+  function loadHlsScript() {
+    hlsReady ??= new Promise((done) => {
+      const script = document.createElement('script');
+      script.src = 'https://cdn.jsdelivr.net/npm/hls.js@1.7.3/dist/hls.min.js';
+      script.onload = script.onerror = done;
+      document.head.append(script);
+    });
+    hlsReady.then(loadHls);
+  }
+  v.addEventListener('playing', goLive);
+  v.addEventListener('error', () => !hls && !pc && goOffline());
+  v.addEventListener('ended', () => goOffline());
+  // If the picture freezes for 8 s (you stopped streaming, or the connection dropped), go back to visuals.
+  setInterval(() => {
+    if (!videoLive) return;
+    if (v.currentTime === lastTime) stuckFor += 2; else stuckFor = 0;
+    lastTime = v.currentTime;
+    if (stuckFor >= 8) goOffline();
+  }, 2000);
+  load();
+}
+
+// Browsers only allow sound after you click or tap something. Joining counts, and so does any tap after.
+function updateSound() {
+  const btn = $('soundBtn');
+  btn.hidden = !videoLive || !me;
+  if (!clubVideo) return;
+  clubVideo.muted = !wantSound;
+  if (wantSound) clubVideo.play().catch(() => {});
+  btn.textContent = wantSound ? '🔊 Sound on' : '🔇 Tap for sound';
+}
+function soundFromGesture() {
+  if (!me || wantSound || soundOff) return;
+  wantSound = true;
+  updateSound();
+}
+$('soundBtn').onclick = (e) => {
+  e.stopPropagation();
+  wantSound = !wantSound;
+  soundOff = !wantSound;
+  updateSound();
+};
+for (const type of ['pointerdown', 'keydown']) addEventListener(type, soundFromGesture, true);
+
 // Every frame, put the flat player exactly where the 3D screen appears on your screen.
 // Twitch won't play a tilted player, so it moves and resizes but doesn't take on perspective.
 const corners = [[-1, -1], [1, -1], [1, 1], [-1, 1]].map(([x, y]) =>
@@ -470,7 +662,7 @@ const projected = new THREE.Vector3();
 let lastRect = '';
 function placePlayer() {
   const el = $('player');
-  if (!twitchPlayer || !me || inGreenRoom(local.z)) { el.classList.remove('on'); return; }
+  if (!twitchPlayer || videoLive || !me || inGreenRoom(local.z)) { el.classList.remove('on'); return; }
   let minX = Infinity, maxX = -Infinity, minY = Infinity, maxY = -Infinity, behind = false;
   for (const c of corners) {
     projected.copy(c).project(camera);
@@ -537,7 +729,29 @@ vipSign.position.set((doorL + doorR) / 2, DOOR_H + 0.45, BACK_Z + 0.15);
 vipSign.scale.multiplyScalar(1.4);
 scene.add(vipSign);
 
-// ---- Moving light beams and colored spotlights (the lights stay colorful)
+// ---- Light rig: truss, wide beams, lasers. updateLights() runs every frame and follows `lights`.
+const trussMat = new THREE.MeshStandardMaterial({ color: 0x111114, metalness: 0.8, roughness: 0.4 });
+const TRUSS_Y = 9; // the lighting grid hangs mid-height, with open space above it
+function truss(len, x, z, alongX) {
+  // Two rails with cross bars, like a real lighting truss.
+  for (const o of [-0.18, 0.18]) {
+    alongX ? box(len, 0.06, 0.06, x, TRUSS_Y + o, z, trussMat) : box(0.06, 0.06, len, x, TRUSS_Y + o, z, trussMat);
+  }
+  for (let i = -len / 2; i <= len / 2; i += 0.8) {
+    alongX ? box(0.03, 0.36, 0.03, x + i, TRUSS_Y, z, trussMat) : box(0.03, 0.36, 0.03, x, TRUSS_Y, z + i, trussMat);
+  }
+}
+truss(22, 0, -4.4, true); // over the front of the stage
+truss(36, 0, 6, true); // across the middle of the room
+truss(36, 0, 15, true); // across the back of the room
+truss(28, room.minX + 0.4, 6, false); // left wall
+truss(28, room.maxX - 0.4, 6, false); // right wall
+// Chains from the trusses up to the ceiling
+for (const [x, z] of [[-10, -4.4], [10, -4.4], [-17, 6], [0, 6], [17, 6], [-17, 15], [0, 15], [17, 15]]) {
+  box(0.03, H - TRUSS_Y, 0.03, x, (H + TRUSS_Y) / 2, z, trussMat);
+}
+
+// Wide soft beams hanging from the truss (the original moving lights)
 const beams = [];
 const beamGeo = new THREE.ConeGeometry(1.4, 9, 24, 1, true);
 beamGeo.translate(0, -4.5, 0);
@@ -548,16 +762,480 @@ beamColors.forEach((c, i) => {
     depthWrite: false, side: THREE.DoubleSide, fog: false,
   });
   const beam = new THREE.Mesh(beamGeo, mat);
-  beam.position.set(-10 + i * 4, H - 0.2, -2);
+  beam.position.set(-15 + i * 6, TRUSS_Y - 0.2, i % 2 ? 15 : 6);
+  beam.userData.rainbow = new THREE.Color(c);
   scene.add(beam);
   beams.push(beam);
 });
 const spots = [0xff2bd6, 0x29e7ff, 0x9146ff].map((c, i) => {
   const l = new THREE.PointLight(c, 30, 16, 1.6);
-  l.position.set(-6 + i * 6, 4, 2);
+  l.position.set(-8 + i * 8, 5, 6);
+  l.userData.rainbow = new THREE.Color(c);
   scene.add(l);
   return l;
 });
+// One big light that floods the whole room in a color during washes and drops.
+const flood = new THREE.PointLight(0xffffff, 0, 60, 0.6);
+flood.position.set(0, 9, 6);
+scene.add(flood);
+
+// Lasers. Each beam is drawn by a small shader: a hot white-ish core inside a colored glow,
+// fading with distance and shimmering where it passes through moving haze.
+const NOISE_GLSL = `
+  float hash3(vec3 p) { return fract(sin(dot(p, vec3(127.1, 311.7, 74.7))) * 43758.5453); }
+  float noise3(vec3 p) {
+    vec3 i = floor(p), f = fract(p);
+    f = f * f * (3.0 - 2.0 * f);
+    return mix(mix(mix(hash3(i), hash3(i + vec3(1,0,0)), f.x), mix(hash3(i + vec3(0,1,0)), hash3(i + vec3(1,1,0)), f.x), f.y),
+               mix(mix(hash3(i + vec3(0,0,1)), hash3(i + vec3(1,0,1)), f.x), mix(hash3(i + vec3(0,1,1)), hash3(i + vec3(1,1,1)), f.x), f.y), f.z);
+  }
+  float haze(vec3 p, float t) {
+    return 0.5 * noise3(p * 0.9 + vec3(t * 0.25, t * 0.1, 0.0)) + 0.5 * noise3(p * 2.3 - vec3(0.0, t * 0.35, t * 0.2));
+  }`;
+const fxTime = { value: 0 }; // shared clock for every laser shader
+const laserGeo = new THREE.CylinderGeometry(0.05, 0.05, 1, 10, 1, true).translate(0, 0.5, 0).rotateX(Math.PI / 2);
+const laserShader = {
+  vertexShader: `
+    varying vec3 vN; varying vec3 vView; varying vec3 vWorld; varying float vAlong;
+    void main() {
+      vec4 w = modelMatrix * vec4(position, 1.0);
+      vWorld = w.xyz; vAlong = position.z;
+      vN = normalize(mat3(modelMatrix) * normal);
+      vView = cameraPosition - w.xyz;
+      gl_Position = projectionMatrix * viewMatrix * w;
+    }`,
+  fragmentShader: `
+    uniform vec3 color; uniform float opacity; uniform float time; uniform float len;
+    varying vec3 vN; varying vec3 vView; varying vec3 vWorld; varying float vAlong;
+    ${NOISE_GLSL}
+    void main() {
+      float ndv = abs(dot(normalize(vN), normalize(vView)));
+      float core = pow(ndv, 28.0);
+      float glow = pow(ndv, 3.0);
+      float h = 0.35 + 1.1 * haze(vWorld, time);
+      float dist = vAlong * len;
+      float fade = smoothstep(0.0, 0.4, dist) * 0.25 + 0.75;
+      fade *= 1.0 - smoothstep(4.0, 34.0, dist) * 0.55;
+      vec3 c = color * glow * 0.55 * h + mix(color, vec3(1.0), 0.65) * core * (0.8 + 0.5 * h);
+      gl_FragColor = vec4(c * opacity * fade, 1.0);
+    }`,
+};
+function laserMaterial() {
+  return new THREE.ShaderMaterial({
+    uniforms: { color: { value: new THREE.Color() }, opacity: { value: 0 }, time: fxTime, len: { value: 1 } },
+    ...laserShader, transparent: true, blending: THREE.AdditiveBlending, depthWrite: false,
+  });
+}
+// A soft round glow, used for laser lenses and for the dots where beams hit walls.
+const glowTex = (() => {
+  const c = document.createElement('canvas');
+  c.width = c.height = 64;
+  const g = c.getContext('2d');
+  const grad = g.createRadialGradient(32, 32, 0, 32, 32, 32);
+  grad.addColorStop(0, 'rgba(255,255,255,1)');
+  grad.addColorStop(0.18, 'rgba(255,255,255,.75)');
+  grad.addColorStop(0.45, 'rgba(255,255,255,.18)');
+  grad.addColorStop(1, 'rgba(255,255,255,0)');
+  g.fillStyle = grad;
+  g.fillRect(0, 0, 64, 64);
+  return canvasTexture(c);
+})();
+function glowSprite(size) {
+  const s = new THREE.Sprite(new THREE.SpriteMaterial({ map: glowTex, blending: THREE.AdditiveBlending, depthWrite: false, transparent: true, fog: false }));
+  s.scale.setScalar(size);
+  s.visible = false;
+  scene.add(s);
+  return s;
+}
+// The laser projector boxes on the truss.
+const housingGeo = new THREE.BoxGeometry(0.34, 0.2, 0.34);
+const housingMat = new THREE.MeshStandardMaterial({ color: 0x0b0b0d, metalness: 0.7, roughness: 0.35 });
+function projector(x, y, z) {
+  const h = new THREE.Mesh(housingGeo, housingMat);
+  h.position.set(x, y + 0.12, z);
+  scene.add(h);
+  return h;
+}
+function makeLaser(group, { housing = true, lens = true } = {}) {
+  const mat = laserMaterial();
+  const mesh = new THREE.Mesh(laserGeo, mat);
+  mesh.frustumCulled = false;
+  mesh.visible = false;
+  group.add(mesh);
+  return {
+    mesh, mat, from: new THREE.Vector3(), to: new THREE.Vector3(), housing: housing ? projector(0, -50, 0) : null,
+    lens: lens ? glowSprite(0.28) : null, dot: glowSprite(0.45),
+  };
+}
+const hitPull = new THREE.Vector3();
+function aimLaser(l, color, alpha) {
+  const len = l.from.distanceTo(l.to);
+  const on = alpha > 0.01 && len > 0.1;
+  l.mesh.visible = on;
+  if (l.housing) l.housing.position.set(l.from.x, l.from.y + 0.12, l.from.z);
+  for (const s of [l.lens, l.dot]) if (s) s.visible = on;
+  if (!on) return;
+  l.mesh.position.copy(l.from);
+  l.mesh.lookAt(l.to);
+  l.mesh.scale.set(1, 1, len);
+  l.mat.uniforms.color.value.copy(color);
+  l.mat.uniforms.opacity.value = alpha;
+  l.mat.uniforms.len.value = len;
+  if (l.lens) {
+    l.lens.position.copy(l.from);
+    l.lens.material.color.copy(color).lerp(WHITE, 0.5);
+    l.lens.material.opacity = Math.min(1, alpha * 1.4);
+  }
+  // A bright spot where the beam lands, pulled slightly off the wall so it isn't hidden inside it.
+  hitPull.subVectors(l.from, l.to).setLength(0.08);
+  l.dot.position.copy(l.to).add(hitPull);
+  l.dot.material.color.copy(color);
+  l.dot.material.opacity = alpha * 0.9;
+}
+const laserGroup = new THREE.Group();
+scene.add(laserGroup);
+// Crossfire: rows of white lasers firing across the room from both side walls.
+const cross = [];
+for (let i = 0; i < 28; i++) cross.push(makeLaser(laserGroup));
+// Fan: lasers spreading out from one projector above the DJ booth toward the crowd.
+const fan = [];
+for (let i = 0; i < 14; i++) fan.push(makeLaser(laserGroup, { housing: i === 0, lens: i === 0 }));
+
+// Liquid sky: a rippling sheet of laser light just above everyone's heads, fanning out from the stage.
+const SKY_Y = 5.2, SKY_ORIGIN_Z = -4.6;
+const skyMat = new THREE.ShaderMaterial({
+  uniforms: { color: { value: new THREE.Color() }, opacity: { value: 0 }, time: fxTime },
+  vertexShader: `
+    uniform float time; varying vec3 vWorld;
+    void main() {
+      vec4 w = modelMatrix * vec4(position, 1.0);
+      w.y += sin(w.x * 0.35 + time * 1.3) * 0.18 + sin(w.z * 0.5 - time * 0.9) * 0.14;
+      vWorld = w.xyz;
+      gl_Position = projectionMatrix * viewMatrix * w;
+    }`,
+  fragmentShader: `
+    uniform vec3 color; uniform float opacity; uniform float time; varying vec3 vWorld;
+    ${NOISE_GLSL}
+    void main() {
+      vec2 d = vec2(vWorld.x, vWorld.z - (${SKY_ORIGIN_Z.toFixed(1)}));
+      float dist = length(d);
+      float ang = atan(d.x, d.y);
+      float lines = pow(0.5 + 0.5 * sin(ang * 140.0 + time * 0.7), 18.0);
+      float sheen = 0.18;
+      float h = 0.3 + 1.2 * haze(vWorld * 0.6, time);
+      float fan = smoothstep(1.25, 1.0, abs(ang));
+      float fade = smoothstep(0.5, 2.5, dist) * (1.0 - smoothstep(14.0, 30.0, dist));
+      vec3 c = color * (lines * 0.9 + sheen) * h * fan * fade;
+      gl_FragColor = vec4(c * opacity, 1.0);
+    }`,
+  transparent: true, blending: THREE.AdditiveBlending, depthWrite: false, side: THREE.DoubleSide,
+});
+const sky = new THREE.Mesh(new THREE.PlaneGeometry(room.maxX - room.minX, room.maxZ - SKY_ORIGIN_Z, 48, 40), skyMat);
+sky.rotation.x = -Math.PI / 2;
+sky.position.set(0, SKY_Y, (room.maxZ + SKY_ORIGIN_Z) / 2);
+sky.visible = false;
+scene.add(sky);
+const skyHousing = projector(0, SKY_Y - 0.12, SKY_ORIGIN_Z);
+box(0.04, TRUSS_Y - SKY_Y - 0.2, 0.04, 0, (TRUSS_Y + SKY_Y) / 2, SKY_ORIGIN_Z, trussMat); // hanging rod
+const skyLens = glowSprite(0.6);
+skyLens.position.set(0, SKY_Y, SKY_ORIGIN_Z + 0.15);
+
+// ---- Beam rig: dozens of sharp beam lights on the trusses and rings, moving together in shapes.
+// Shapes come from the light desk: down, fan, pyramid (all meet on the dance floor), sunburst (up and out
+// into the ceiling haze) and chase (straight down, running along each row).
+const beamLightGeo = new THREE.CylinderGeometry(0.2, 0.04, 1, 10, 1, true).translate(0, 0.5, 0).rotateX(Math.PI / 2);
+const headGeo = new THREE.CylinderGeometry(0.16, 0.2, 0.34, 10);
+const yokeGeo = new THREE.BoxGeometry(0.46, 0.08, 0.12);
+const beamHeads = [];
+function beamHead(x, y, z, group, idx, center) {
+  const head = new THREE.Mesh(headGeo, housingMat);
+  head.position.set(x, y - 0.25, z);
+  const yoke = new THREE.Mesh(yokeGeo, trussMat);
+  yoke.position.set(x, y - 0.05, z);
+  scene.add(head, yoke);
+  const mat = laserMaterial();
+  const mesh = new THREE.Mesh(beamLightGeo, mat);
+  mesh.frustumCulled = false;
+  mesh.visible = false;
+  laserGroup.add(mesh);
+  beamHeads.push({
+    mesh, mat, head, group, idx, center: center || new THREE.Vector3(x, y, z),
+    from: new THREE.Vector3(x, y - 0.4, z), dir: new THREE.Vector3(0, -1, 0), aim: new THREE.Vector3(0, -1, 0),
+    lens: glowSprite(0.35), dot: glowSprite(0.8),
+  });
+}
+// Rows of heads on the trusses
+const ROWS = [
+  { z: -4.4, from: -9, to: 9, n: 8 },
+  { z: 6, from: -16, to: 16, n: 12 },
+  { z: 15, from: -16, to: 16, n: 10 },
+];
+ROWS.forEach((r, g) => {
+  for (let i = 0; i < r.n; i++) beamHead(r.from + ((r.to - r.from) * i) / (r.n - 1), TRUSS_Y, r.z, g, i);
+});
+// Ring halos hanging over the dance floor, each with a circle of beam heads and hanging light tubes.
+const RINGS = [
+  { x: -9, z: 9, y: 12.2, r: 3.2 },
+  { x: 9, z: 9, y: 12.2, r: 3.2 },
+  { x: 0, z: 1.5, y: 13, r: 2.6 },
+];
+const ringMats = [];
+const tubeMats = [];
+const tubeGeo = new THREE.CylinderGeometry(0.045, 0.045, 1, 8);
+RINGS.forEach((ring, g) => {
+  const c = new THREE.Vector3(ring.x, ring.y, ring.z);
+  const ringMat = new THREE.MeshBasicMaterial({ color: 0xffffff });
+  ringMats.push(ringMat);
+  const halo = new THREE.Mesh(new THREE.TorusGeometry(ring.r, 0.11, 10, 72), ringMat);
+  halo.rotation.x = Math.PI / 2;
+  halo.position.copy(c);
+  scene.add(halo);
+  const frame = new THREE.Mesh(new THREE.TorusGeometry(ring.r, 0.2, 6, 48), trussMat);
+  frame.rotation.x = Math.PI / 2;
+  frame.position.set(c.x, c.y + 0.25, c.z);
+  scene.add(frame);
+  // Cables up to the ceiling
+  for (let a = 0; a < 3; a++) {
+    const ang = (a / 3) * Math.PI * 2;
+    box(0.02, H - c.y, 0.02, c.x + Math.cos(ang) * ring.r, (H + c.y) / 2, c.z + Math.sin(ang) * ring.r, trussMat);
+  }
+  // Hanging light tubes of different lengths
+  const n = 14;
+  for (let i = 0; i < n; i++) {
+    const ang = (i / n) * Math.PI * 2;
+    const len = 2.2 + ((i * 7) % 5) * 0.55;
+    const m = new THREE.MeshBasicMaterial({ color: 0xffffff });
+    tubeMats.push({ m, g, i, n });
+    const tube = new THREE.Mesh(tubeGeo, m);
+    tube.scale.y = len;
+    tube.position.set(c.x + Math.cos(ang) * (ring.r - 0.5), c.y - 0.2 - len / 2, c.z + Math.sin(ang) * (ring.r - 0.5));
+    scene.add(tube);
+  }
+  const heads = 8;
+  for (let i = 0; i < heads; i++) {
+    const ang = (i / heads) * Math.PI * 2 + 0.2;
+    beamHead(c.x + Math.cos(ang) * (ring.r + 0.05), c.y - 0.05, c.z + Math.sin(ang) * (ring.r + 0.05), 3 + g, i, c);
+  }
+});
+
+// How far a beam goes before it hits the floor, ceiling or a wall.
+const ROOM_BOX = { minX: room.minX - 1, maxX: room.maxX + 1, minZ: BACK_Z, maxZ: room.maxZ + 1 };
+function hitDistance(o, d) {
+  let t = 60;
+  if (d.y < -1e-4) t = Math.min(t, (0.02 - o.y) / d.y);
+  if (d.y > 1e-4) t = Math.min(t, (H - 0.02 - o.y) / d.y);
+  if (d.x < -1e-4) t = Math.min(t, (ROOM_BOX.minX - o.x) / d.x);
+  if (d.x > 1e-4) t = Math.min(t, (ROOM_BOX.maxX - o.x) / d.x);
+  if (d.z < -1e-4) t = Math.min(t, (ROOM_BOX.minZ - o.z) / d.z);
+  if (d.z > 1e-4) t = Math.min(t, (ROOM_BOX.maxZ - o.z) / d.z);
+  return Math.max(0.1, t);
+}
+const beamColor = new THREE.Color();
+const apex = new THREE.Vector3();
+const tmpV = new THREE.Vector3();
+const beamTo = new THREE.Vector3();
+function updateBeams(tt, beat, pulse, flash, dropping) {
+  beamColor.set(lights.beamColor || '#ffffff');
+  let shape = lights.beams || 'fan';
+  if (dropping) shape = Math.floor(beat / 4) % 2 ? 'sunburst' : 'pyramid';
+  const on = shape !== 'off';
+  // Where the pyramid's beams meet: drifting slowly around the dance floor.
+  apex.set(Math.sin(tt * 0.3) * 4, 0.05, 7 + Math.cos(tt * 0.23) * 4);
+  for (const b of beamHeads) {
+    const onRing = b.group >= 3;
+    const k = b.idx;
+    let alpha = 0.55 + 0.45 * pulse;
+    switch (shape) {
+      case 'down':
+        b.aim.set(Math.sin(tt * 0.5 + k) * 0.12, -1, Math.cos(tt * 0.4 + k) * 0.12);
+        break;
+      case 'fan': {
+        // Each row opens and closes like a hand of cards, rows moving in opposite directions.
+        const row = ROWS[b.group];
+        const n = onRing ? 8 : row.n;
+        const spread = (k / (n - 1) - 0.5) * 2; // -1 .. 1
+        const open = 0.35 + 0.65 * (0.5 + 0.5 * Math.sin(tt * 0.9 + b.group * 1.3));
+        if (onRing) tmpV.subVectors(b.from, b.center).setY(0).normalize().multiplyScalar(0.9 * open);
+        else tmpV.set(spread * 1.1 * open, 0, Math.sin(tt * 0.7 + b.group) * 0.35);
+        b.aim.set(tmpV.x, -1, tmpV.z);
+        break;
+      }
+      case 'pyramid':
+        b.aim.subVectors(apex, b.from);
+        break;
+      case 'sunburst': {
+        // Up and outward into the ceiling haze, slowly turning.
+        if (onRing) tmpV.subVectors(b.from, b.center).setY(0).normalize();
+        else tmpV.set((k / ((ROWS[b.group].n - 1) || 1) - 0.5) * 2, 0, b.group === 0 ? -0.3 : 0.3);
+        tmpV.applyAxisAngle(WORLD_UP, Math.sin(tt * 0.4) * 0.5);
+        b.aim.set(tmpV.x * 1.3, onRing ? 0.35 : 0.6, tmpV.z * 1.3);
+        break;
+      }
+      case 'chase': {
+        b.aim.set(0, -1, 0.15);
+        const n = onRing ? 8 : ROWS[b.group].n;
+        const pos = (beat * 2) % n;
+        const d = Math.min(Math.abs(k - pos), n - Math.abs(k - pos));
+        alpha = Math.max(0.08, 1 - d * 0.55);
+        break;
+      }
+    }
+    b.aim.normalize();
+    b.dir.lerp(b.aim, 0.12).normalize(); // heads swing smoothly to their new aim, like real motors
+    const a = on ? alpha * flash * (dropping ? 1 : 0.85) : 0;
+    b.mesh.visible = b.lens.visible = b.dot.visible = a > 0.01;
+    if (!b.mesh.visible) continue;
+    const len = hitDistance(b.from, b.dir);
+    b.mesh.position.copy(b.from);
+    beamTo.copy(b.from).addScaledVector(b.dir, len);
+    b.mesh.lookAt(beamTo);
+    b.mesh.scale.set(1, 1, len);
+    b.mat.uniforms.color.value.copy(beamColor);
+    b.mat.uniforms.opacity.value = a * 1.3;
+    b.mat.uniforms.len.value = len;
+    b.head.lookAt(beamTo); // the fixture turns to face where it shines
+    b.head.rotateX(Math.PI / 2);
+    b.lens.position.copy(b.from);
+    b.lens.material.color.copy(beamColor).lerp(WHITE, 0.6);
+    b.lens.material.opacity = Math.min(1, a * 1.5);
+    b.dot.position.copy(beamTo).addScaledVector(b.dir, -0.08);
+    b.dot.material.color.copy(beamColor);
+    b.dot.material.opacity = a * 0.7;
+  }
+  // Rings glow in the beam color; their tubes ripple around the circle on the beat.
+  const ringGlow = (on ? 0.5 + 0.5 * pulse : 0.25) * flash;
+  for (const m of ringMats) m.color.copy(beamColor).multiplyScalar(0.35 + ringGlow * 0.9);
+  for (const t of tubeMats) {
+    const wave = 0.5 + 0.5 * Math.sin(beat * Math.PI - (t.i / t.n) * Math.PI * 4 + t.g);
+    t.m.color.copy(beamColor).multiplyScalar((0.15 + 0.85 * wave * ringGlow) * (on ? 1 : 0.4));
+  }
+}
+const WORLD_UP = new THREE.Vector3(0, 1, 0);
+
+// Wet-look floor: a faint, rippled reflection of the room, lasers and people (computers only).
+let wetFloor = null;
+if (!lowPower) {
+  wetFloor = new Reflector(new THREE.PlaneGeometry(W, D), {
+    textureWidth: Math.round(innerWidth * 0.5), textureHeight: Math.round(innerHeight * 0.5), clipBias: 0.003,
+    shader: {
+      uniforms: { color: { value: null }, tDiffuse: { value: null }, textureMatrix: { value: null }, time: fxTime },
+      vertexShader: `
+        uniform mat4 textureMatrix; varying vec4 vUv; varying vec3 vWorld;
+        void main() {
+          vUv = textureMatrix * vec4(position, 1.0);
+          vWorld = (modelMatrix * vec4(position, 1.0)).xyz;
+          gl_Position = projectionMatrix * modelViewMatrix * vec4(position, 1.0);
+        }`,
+      fragmentShader: `
+        uniform sampler2D tDiffuse; uniform float time; varying vec4 vUv; varying vec3 vWorld;
+        ${NOISE_GLSL}
+        void main() {
+          vec4 uv = vUv;
+          vec2 n = vec2(noise3(vec3(vWorld.xz * 0.7, time * 0.15)), noise3(vec3(vWorld.zx * 0.7 + 7.0, time * 0.15))) - 0.5;
+          uv.xy += n * 0.012 * uv.w;
+          vec3 r = texture2DProj(tDiffuse, uv).rgb;
+          float streak = 0.75 + 0.5 * noise3(vec3(vWorld.x * 0.6, vWorld.z * 4.0, 1.0));
+          // Fade it out right around you, so beams passing close to the camera don't mirror as big streaks.
+          float near = smoothstep(4.0, 11.0, distance(vWorld, cameraPosition));
+          gl_FragColor = vec4(r * 0.28 * streak * near, 1.0);
+        }`,
+    },
+  });
+  wetFloor.material.transparent = true;
+  wetFloor.material.blending = THREE.AdditiveBlending;
+  wetFloor.material.depthWrite = false;
+  wetFloor.rotation.x = -Math.PI / 2;
+  wetFloor.position.set(CX, 0.05, CZ);
+  scene.add(wetFloor);
+}
+
+const WHITE = new THREE.Color(0xffffff);
+const mainColor = new THREE.Color(lights.color);
+const tmpColor = new THREE.Color();
+let reduceFlash = store.get('club.reduceFlash') === '1';
+function lightsState(beat) {
+  const dropAge = lights.drop ? ((serverNow() - lights.drop) / 60000) * lights.bpm : Infinity;
+  const dropping = dropAge >= 0 && dropAge < DROP_BEATS;
+  return { dropping, dropAge };
+}
+function updateLights(t, beat, pulse) {
+  mainColor.set(lights.color);
+  const { dropping } = lightsState(beat);
+  const look = lights.look;
+  const sp = lights.speed;
+  const tt = t * sp;
+  fxTime.value = t;
+  // Strobe flashes on every 8th note. "Reduce flashing" turns it into a gentle pulse.
+  const strobeOn = lights.strobe || dropping;
+  const flash = strobeOn ? (reduceFlash ? 0.4 + 0.6 * pulse : ((beat * 2) % 1 < 0.25 ? 1 : 0.12)) : 1;
+
+  // Wide beams
+  beams.forEach((b, i) => {
+    b.rotation.z = Math.sin(tt * 0.7 + i) * 0.6;
+    b.rotation.x = Math.cos(tt * 0.5 + i * 1.3) * 0.5;
+    const c = look === 'rainbow' && !dropping ? b.userData.rainbow : mainColor;
+    b.material.color.copy(c);
+    let o = look === 'wash' ? 0.14 + pulse * 0.1 : look === 'rainbow' ? 0.06 + pulse * 0.1 : 0.03 + pulse * 0.05;
+    if (dropping) o = 0.16 + pulse * 0.12;
+    b.material.opacity = o * flash;
+  });
+  spots.forEach((l, i) => {
+    l.position.x = Math.sin(tt * 0.6 + i * 2.1) * 14;
+    l.position.z = 6 + Math.cos(tt * 0.4 + i) * 8;
+    l.color.copy(look === 'rainbow' && !dropping ? l.userData.rainbow : mainColor);
+    l.intensity = (15 + pulse * 35) * flash;
+  });
+
+  // Room flood: the haze and the room take on the color in a wash or a drop.
+  const floodAmt = dropping ? 0.75 + pulse * 0.25 : look === 'wash' ? 0.35 + pulse * 0.15 : 0;
+  flood.color.copy(mainColor);
+  flood.intensity = floodAmt * 60 * flash;
+  tmpColor.copy(mainColor).multiplyScalar(floodAmt * 0.3 * flash);
+  scene.fog.color.copy(BASE_FOG).add(tmpColor);
+  // Thicker haze when flooded, so the whole room glows in the color.
+  scene.fog.near = 26 - floodAmt * 22;
+  scene.fog.far = 70 - floodAmt * 25;
+  hemi.color.copy(HEMI_SKY).lerp(mainColor, Math.min(1, floodAmt));
+  hemi.intensity = 0.5 + floodAmt * 0.8 * flash;
+
+  // Crossfire lasers (white): on in the crossfire look and during drops.
+  const crossAlpha = (look === 'crossfire' ? 0.45 + pulse * 0.3 : 0) || (dropping ? 0.6 : 0);
+  cross.forEach((l, i) => {
+    const left = i % 2 === 0;
+    const row = Math.floor(i / 2);
+    const zFrom = -4 + (row / 13) * 23;
+    const sx = left ? room.minX + 0.4 : room.maxX - 0.4;
+    l.from.set(sx, TRUSS_Y - 0.3, zFrom);
+    // Each laser sweeps up and down and side to side, so the lines keep crossing.
+    const swing = Math.sin(tt * 0.9 + row * 0.7 + (left ? 0 : 1.7));
+    l.to.set(left ? room.maxX + 0.9 : room.minX - 0.9, 5 + swing * 2.2, zFrom + Math.cos(tt * 0.6 + row) * 9);
+    aimLaser(l, WHITE, crossAlpha * flash);
+  });
+
+  // Fan lasers (main color, or rainbow): on in sweep and rainbow looks and during drops.
+  const fanAlpha = look === 'sweep' ? 0.85 : look === 'rainbow' ? 0.35 : 0;
+  const fanA = dropping ? 0.7 : fanAlpha * 0.8;
+  fan.forEach((l, i) => {
+    const k = i / (fan.length - 1) - 0.5; // -0.5 .. 0.5 across the fan
+    l.from.set(0, TRUSS_Y - 0.3, -4.4);
+    // The fan opens and closes and tilts down over the crowd, landing on the floor and side walls.
+    const open = 0.55 + 0.45 * Math.sin(tt * 0.8);
+    const tx = k * 60 * open;
+    l.to.set(THREE.MathUtils.clamp(tx, room.minX - 0.9, room.maxX + 0.9), Math.abs(tx) > room.maxX ? 2 + Math.sin(tt + k * 3) : 0.05,
+      9 + 7 * Math.sin(tt * 0.6 + k * 2.5));
+    const c = look === 'rainbow' && !dropping ? palette[i % palette.length] : mainColor;
+    aimLaser(l, c, fanA * (0.7 + 0.3 * pulse) * flash);
+  });
+  updateBeams(tt, beat, pulse, flash, dropping);
+  // Liquid sky sheet
+  const skyA = look === 'sky' ? 0.85 + pulse * 0.15 : dropping ? 0.5 : 0;
+  sky.visible = skyLens.visible = skyA * flash > 0.01;
+  skyMat.uniforms.color.value.copy(look === 'rainbow' ? WHITE : mainColor);
+  skyMat.uniforms.opacity.value = skyA * flash;
+  skyLens.material.color.copy(mainColor).lerp(WHITE, 0.5);
+  skyLens.material.opacity = Math.min(1, skyA * 1.4 * flash);
+  return { dropping, floodAmt, flash };
+}
 
 // ---------------------------------------------------------------- avatars
 const avatars = new Map();
@@ -615,7 +1293,7 @@ class Avatar {
     this.id = p.id;
     this.name = p.name;
     this.isDj = p.isDj;
-    this.stage = p.stage; this.vip = p.vip;
+    this.stage = p.stage; this.vip = p.vip; this.lights = !!p.lights;
     this.x = this.tx = p.x; this.z = this.tz = p.z; this.ry = this.try = p.ry;
     this.dance = p.dance;
     this.phase = Math.random() * 10;
@@ -669,9 +1347,9 @@ class Avatar {
     this.label.position.y = 1.85;
     this.root.add(this.label);
   }
-  setPerms(stageOk, vipOk) {
+  setPerms(stageOk, vipOk, lightsOk) {
     const changed = this.vip !== vipOk;
-    this.stage = stageOk; this.vip = vipOk;
+    this.stage = stageOk; this.vip = vipOk; this.lights = !!lightsOk;
     if (changed) this.makeLabel();
   }
   setDance(d) { this.dance = d; }
@@ -701,7 +1379,7 @@ class Avatar {
     this.label.material.opacity = THREE.MathUtils.clamp((camDistance - 3) / 3, 0, 1);
 
     // Dances
-    const beat = (t * BPM) / 60;
+    const beat = currentBeat();
     const b = this.body;
     b.position.set(0, 0, 0); b.rotation.set(0, 0, 0); b.scale.set(1, 1, 1);
     switch (this.dance) {
@@ -768,11 +1446,14 @@ function openDjMenu(id) {
   $('djVip').textContent = a.vip ? 'Remove from green room' : 'Let into green room';
   $('djStage').classList.toggle('on', a.stage);
   $('djVip').classList.toggle('on', a.vip);
+  $('djLights').textContent = a.lights ? 'Take back the lights' : 'Hand over the lights';
+  $('djLights').classList.toggle('on', a.lights);
   $('djMenu').hidden = false;
 }
 function closeDjMenu() { djMenuFor = null; $('djMenu').hidden = true; }
 $('djStage').onclick = () => { const a = avatars.get(djMenuFor); if (a) grant(a.id, 'stage', !a.stage); };
 $('djVip').onclick = () => { const a = avatars.get(djMenuFor); if (a) grant(a.id, 'vip', !a.vip); };
+$('djLights').onclick = () => { const a = avatars.get(djMenuFor); if (a) grant(a.id, 'lights', !a.lights); };
 $('djClose').onclick = closeDjMenu;
 
 $('crowdBtn').onclick = () => { $('crowd').hidden = !$('crowd').hidden; renderCrowd(); };
@@ -804,10 +1485,124 @@ function renderCrowd() {
     vp.textContent = 'VIP';
     vp.classList.toggle('on', a.vip);
     vp.onclick = () => grant(a.id, 'vip', !a.vip);
-    li.append(name, st, vp);
+    const lt = document.createElement('button');
+    lt.textContent = 'Lights';
+    lt.classList.toggle('on', a.lights);
+    lt.onclick = () => grant(a.id, 'lights', !a.lights);
+    li.append(name, st, vp, lt);
     list.append(li);
   }
 }
+
+// ---------------------------------------------------------------- light desk
+// The DJ, and anyone the DJ hands the lights to, runs the show from here. Changes go to the server,
+// which sends the new state to everyone (including us), so every screen shows the same lights.
+const LOOK_LABELS = { rainbow: 'Rainbow', crossfire: 'Crossfire', sweep: 'Laser fan', sky: 'Liquid sky', wash: 'Color wash' };
+const SWATCHES = ['#ff2a4d', '#ff2bd6', '#9146ff', '#2b5bff', '#29e7ff', '#3dff8b', '#ffd12b', '#ffffff'];
+const SPEEDS = [[0.5, 'Slow'], [1, 'Normal'], [2, 'Fast']];
+function sendLights(change) { if (me?.lights) send({ t: 'lights', ...change }); }
+
+for (const [look, label] of Object.entries(LOOK_LABELS)) {
+  const b = document.createElement('button');
+  b.className = 'desk-btn'; b.dataset.look = look; b.textContent = label;
+  b.onclick = () => sendLights({ look });
+  $('deskLooks').append(b);
+}
+for (const c of SWATCHES) {
+  const b = document.createElement('button');
+  b.className = 'swatch'; b.dataset.color = c; b.style.background = c; b.title = c;
+  b.onclick = () => sendLights({ color: c });
+  $('deskColors').insertBefore(b, $('deskPicker'));
+}
+const BEAM_LABELS = { off: 'Off', down: 'Down', fan: 'Fan', pyramid: 'Pyramid', sunburst: 'Sunburst', chase: 'Chase' };
+for (const [beams, label] of Object.entries(BEAM_LABELS)) {
+  const b = document.createElement('button');
+  b.className = 'desk-btn'; b.dataset.beams = beams; b.textContent = label;
+  b.onclick = () => sendLights({ beams });
+  $('deskBeams').append(b);
+}
+for (const c of ['#ffffff', '#cfe3ff', '#ffb347', '#ff2a4d', '#ff2bd6', '#9146ff', '#29e7ff', '#3dff8b']) {
+  const b = document.createElement('button');
+  b.className = 'swatch'; b.dataset.beamColor = c; b.style.background = c; b.title = c;
+  b.onclick = () => sendLights({ beamColor: c });
+  $('deskBeamColors').append(b);
+}
+for (const [speed, label] of SPEEDS) {
+  const b = document.createElement('button');
+  b.className = 'desk-btn'; b.dataset.speed = speed; b.textContent = label;
+  b.onclick = () => sendLights({ speed });
+  $('deskSpeed').append(b);
+}
+// Dragging around the color picker sends at most ~8 updates a second, always ending on the final color.
+let pickTimer = 0, pickLast = 0;
+$('deskPicker').oninput = () => {
+  clearTimeout(pickTimer);
+  const wait = Math.max(0, 130 - (performance.now() - pickLast));
+  pickTimer = setTimeout(() => { pickLast = performance.now(); sendLights({ color: $('deskPicker').value }); }, wait);
+};
+$('deskStrobe').onclick = () => sendLights({ strobe: !lights.strobe });
+$('deskDrop').onclick = () => sendLights({ drop: true });
+$('deskBpm').onchange = () => {
+  const bpm = Number($('deskBpm').value);
+  if (bpm >= 60 && bpm <= 200) sendLights({ bpm });
+  else $('deskBpm').value = lights.bpm;
+};
+// Tap along with the music: 4+ taps sets the tempo, and every tap lines the lights up with the beat.
+let taps = [];
+$('deskTap').onclick = () => {
+  const now = performance.now();
+  if (taps.length && now - taps[taps.length - 1] > 2000) taps = [];
+  taps.push(now);
+  taps = taps.slice(-8);
+  let bpm = lights.bpm;
+  if (taps.length >= 4) bpm = Math.round((60000 / ((taps[taps.length - 1] - taps[0]) / (taps.length - 1))) * 10) / 10;
+  if (bpm >= 60 && bpm <= 200) sendLights({ bpm, beat: true });
+};
+$('deskTrackForm').onsubmit = (e) => {
+  e.preventDefault();
+  sendLights({ track: $('deskTrack').value });
+  $('deskTrack').blur();
+};
+$('lightsBtn').onclick = () => { $('desk').hidden = !$('desk').hidden; renderDesk(); };
+$('deskClose').onclick = () => { $('desk').hidden = true; };
+
+function renderDesk() {
+  for (const b of $('deskLooks').children) b.classList.toggle('on', b.dataset.look === lights.look);
+  for (const b of $('deskColors').querySelectorAll('.swatch')) b.classList.toggle('on', b.dataset.color === lights.color);
+  for (const b of $('deskBeams').children) b.classList.toggle('on', b.dataset.beams === lights.beams);
+  for (const b of $('deskBeamColors').children) b.classList.toggle('on', b.dataset.beamColor === lights.beamColor);
+  for (const b of $('deskSpeed').children) b.classList.toggle('on', Number(b.dataset.speed) === lights.speed);
+  $('deskStrobe').classList.toggle('on', lights.strobe);
+  $('deskStrobe').textContent = lights.strobe ? 'Strobe on' : 'Strobe';
+  if (document.activeElement !== $('deskPicker')) $('deskPicker').value = lights.color;
+  if (document.activeElement !== $('deskBpm')) $('deskBpm').value = lights.bpm;
+  if (document.activeElement !== $('deskTrack')) $('deskTrack').value = lights.track;
+}
+function renderNowPlaying() {
+  const dj = [...avatars.values()].find((a) => a.isDj);
+  $('nowPlaying').hidden = !lights.track;
+  $('npDj').textContent = dj ? dj.name : config.channel || '';
+  $('npTrack').textContent = lights.track;
+  $('npBpm').textContent = `${lights.bpm} BPM`;
+}
+function setLights(l, now) {
+  if (!l) return;
+  if (now) clockOffset = now - Date.now();
+  const newDrop = l.drop && l.drop !== lights.drop;
+  lights = l;
+  renderDesk();
+  renderNowPlaying();
+  if (newDrop && serverNow() - l.drop < 2000) toast('DROP');
+}
+
+// Anyone can turn hard strobe flashes into a gentle pulse, just for themselves.
+function renderFlashBtn() { $('flashBtn').textContent = reduceFlash ? 'Flashing: gentle' : 'Flashing: full'; }
+$('flashBtn').onclick = () => {
+  reduceFlash = !reduceFlash;
+  store.set('club.reduceFlash', reduceFlash ? '1' : '0');
+  renderFlashBtn();
+};
+renderFlashBtn();
 
 // ---------------------------------------------------------------- controls
 const local = { x: 0, z: 8, ry: Math.PI };
@@ -852,7 +1647,7 @@ config.emotes.forEach((e, i) => {
 addEventListener('keydown', (e) => {
   if (!me || e.target.tagName === 'INPUT') return;
   const k = e.key.toLowerCase();
-  if (k === 'escape') { closeDjMenu(); $('crowd').hidden = true; return; }
+  if (k === 'escape') { closeDjMenu(); $('crowd').hidden = true; $('desk').hidden = true; return; }
   keys.add(k);
   const n = Number(e.key);
   if (n >= 1 && n <= config.dances.length) setMyDance(config.dances[n - 1]);
@@ -876,7 +1671,7 @@ canvas.addEventListener('pointermove', (e) => {
   drag.x = e.clientX; drag.y = e.clientY;
   if (drag.moved > 8) {
     camYaw -= dx * 0.006;
-    camPitch = THREE.MathUtils.clamp(camPitch + dy * 0.004, 0.05, 1.2);
+    camPitch = THREE.MathUtils.clamp(camPitch + dy * 0.004, -0.45, 1.2); // below 0 = looking up at the lights
   }
 });
 canvas.addEventListener('pointerup', (e) => {
@@ -978,7 +1773,7 @@ let frameNo = 0;
 function frame() {
   const dt = Math.min(clock.getDelta(), 0.1);
   const t = clock.elapsedTime;
-  const beat = (t * BPM) / 60;
+  const beat = currentBeat();
   const pulse = Math.pow(1 - (beat % 1), 3);
 
   if (me) updateLocal(dt);
@@ -986,26 +1781,27 @@ function frame() {
 
   // Dance floor pattern changes every 4 beats
   const pattern = Math.floor(beat / 4) % 3;
+  const show = updateLights(t, beat, pulse);
+  const solidFloor = show.dropping || lights.look === 'wash';
   tiles.forEach(([x, z], i) => {
+    if (solidFloor) {
+      // One color everywhere, rippling out from the stage on the beat.
+      const ring = (Math.hypot(x, z + 4) / 4 - beat * 2) % 1;
+      tileColor.copy(mainColor).multiplyScalar((0.25 + 0.75 * Math.pow(1 - Math.abs(ring), 4)) * show.flash);
+      return tileMesh.setColorAt(i, tileColor);
+    }
     let v;
     if (pattern === 0) v = (Math.floor(beat) + (x + z) / TILE) % 5;
     else if (pattern === 1) v = (Math.floor(beat) + Math.floor(Math.hypot(x, z - 3) / TILE)) % 5;
     else v = ((x / TILE + z / TILE) & 1) ? Math.floor(beat) % 5 : (Math.floor(beat) + 2) % 5;
-    tileColor.copy(palette[(Math.abs(Math.floor(v)) + 5) % 5]).multiplyScalar(0.25 + pulse * 0.55);
+    const shade = (Math.abs(Math.floor(v)) + 5) % 5;
+    if (lights.look === 'rainbow') tileColor.copy(palette[shade]);
+    else tileColor.copy(mainColor).multiplyScalar([1, 0.15, 0.55, 0.05, 0.3][shade]);
+    tileColor.multiplyScalar((0.25 + pulse * 0.55) * show.flash);
     tileMesh.setColorAt(i, tileColor);
   });
   tileMesh.instanceColor.needsUpdate = true;
 
-  beams.forEach((b, i) => {
-    b.rotation.z = Math.sin(t * 0.7 + i) * 0.6;
-    b.rotation.x = Math.cos(t * 0.5 + i * 1.3) * 0.5;
-    b.material.opacity = 0.06 + pulse * 0.1;
-  });
-  spots.forEach((l, i) => {
-    l.position.x = Math.sin(t * 0.6 + i * 2.1) * 9;
-    l.position.z = 3 + Math.cos(t * 0.4 + i) * 5;
-    l.intensity = 15 + pulse * 35;
-  });
   decks.forEach((d) => (d.rotation.y += dt * 3.5));
   if ((frameNo++ & 1) === 0) drawScreen(t, pulse);
   boothStripMat.color.setRGB(0.6 + pulse * 0.4, 0.08 + pulse * 0.1, 0.18 + pulse * 0.12);
@@ -1030,16 +1826,25 @@ function frame() {
   const pad = me && inGreenRoom(local.z) ? 0.3 : 0;
   camera.position.x = THREE.MathUtils.clamp(camera.position.x, inside.minX + pad, inside.maxX - pad);
   camera.position.z = THREE.MathUtils.clamp(camera.position.z, inside.minZ + pad, inside.maxZ - pad);
-  camera.position.y = Math.min(camera.position.y, (me && inGreenRoom(local.z) ? VIP_H : H) - 0.4);
+  camera.position.y = THREE.MathUtils.clamp(camera.position.y, 0.4 + stageHeightAt(camera.position.x, camera.position.z), (me && inGreenRoom(local.z) ? VIP_H : H) - 0.4);
   camera.lookAt(camTarget);
   camera.updateMatrixWorld();
   placePlayer();
 
-  renderer.render(scene, camera);
+  if (composer) composer.render(); else renderer.render(scene, camera);
   requestAnimationFrame(frame);
+}
+if (!lowPower) {
+  composer = new EffectComposer(renderer);
+  composer.addPass(new RenderPass(scene, camera));
+  bloom = new UnrealBloomPass(new THREE.Vector2(innerWidth / 2, innerHeight / 2), 0.6, 0.4, 0.72);
+  composer.addPass(bloom);
+  composer.addPass(new OutputPass());
+  resize();
 }
 frame();
 startTwitchPlayer();
+startClubStream();
 // Name tags are drawn with the club font; redraw them once it has loaded.
 document.fonts.load(`600 44px ${FONT}`).then(() => {
   for (const a of avatars.values()) a.makeLabel();
@@ -1050,4 +1855,4 @@ const savedToken = store.get(TOKEN_KEY, sessionStorage);
 if (savedToken && config.clientId) connect({ token: savedToken });
 
 // For automated testing only.
-window.__club = { avatars, local, get me() { return me; }, grant, walkTo: (x, z) => (target = { x, z }) };
+window.__club = { get lights() { return lights; }, sendLights, get wetFloor() { return wetFloor; }, scene, avatars, local, get me() { return me; }, get videoLive() { return videoLive; }, get streamMode() { return streamMode; }, get clubVideo() { return clubVideo; }, grant, walkTo: (x, z) => (target = { x, z }), screen, THREE, setCam: (yaw, pitch, dist) => { camYaw = yaw; camPitch = pitch; camDist = dist; } };

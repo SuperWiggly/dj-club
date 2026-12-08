@@ -175,3 +175,49 @@ button { cursor: pointer; border: 0; }
   border: 1px solid var(--line); background: rgba(0,0,0,.4);
 }
 #error { color: #ff8a9b; margin: 14px 0 0; min-height: 1em; }
+.card .tip { font-size: 13px; margin: 10px 0 0; }
+.card .tip a { color: var(--text); }
+
+/* Now playing banner */
+#nowPlaying {
+  position: absolute; top: 12px; left: 50%; transform: translateX(-50%);
+  display: flex; gap: 10px; align-items: center; max-width: min(640px, calc(100% - 32px));
+  background: var(--panel); border: 1px solid var(--line); border-radius: 4px;
+  padding: 7px 12px; font-size: 13px; letter-spacing: .06em; white-space: nowrap; backdrop-filter: blur(6px);
+  pointer-events: none;
+}
+#nowPlaying .live { background: var(--red); color: #fff; font-weight: 700; text-transform: uppercase; padding: 1px 6px; border-radius: 3px; font-size: 11px; }
+#npDj { font-weight: 700; text-transform: uppercase; }
+#npTrack { overflow: hidden; text-overflow: ellipsis; min-width: 0; }
+#npBpm { color: var(--muted); }
+#npDj:empty, #npTrack:empty { display: none; }
+#lightsBtn { border-color: rgba(255, 42, 77, .6); }
+#flashBtn { margin-left: auto; color: var(--muted); font-size: 11px; }
+
+/* Light desk */
+#desk { top: 60px; right: 12px; width: min(340px, calc(100% - 24px)); max-height: calc(100% - 230px); overflow-y: auto; }
+.desk-label { color: var(--muted); font-size: 11px; text-transform: uppercase; letter-spacing: .1em; margin: 10px 0 5px; }
+.desk-row { display: flex; gap: 6px; flex-wrap: wrap; align-items: center; }
+.desk-row.big { margin-top: 12px; }
+.desk-btn {
+  padding: 8px 10px; min-height: 38px; border-radius: 4px; border: 1px solid var(--line);
+  background: rgba(255,255,255,.04); font-size: 12px; font-weight: 600; text-transform: uppercase; letter-spacing: .06em;
+}
+.desk-btn.on { background: var(--text); color: #000; border-color: transparent; }
+.desk-row.big .desk-btn { flex: 1; min-height: 52px; font-size: 15px; }
+.desk-btn.drop { background: var(--red); border-color: var(--red); color: #fff; }
+.desk-btn.drop:active, .desk-btn:active { transform: scale(.96); }
+#deskStrobe.on { background: #fff; color: #000; }
+.swatch { width: 30px; height: 30px; border-radius: 50%; border: 2px solid transparent; padding: 0; }
+.swatch.on { border-color: #fff; box-shadow: 0 0 0 2px #000 inset; }
+#deskPicker { width: 34px; height: 34px; padding: 0; border: 1px solid var(--line); border-radius: 50%; background: none; cursor: pointer; }
+#deskBpm, #deskTrack {
+  padding: 8px 10px; border-radius: 4px; border: 1px solid var(--line); background: rgba(0,0,0,.4); min-height: 38px;
+}
+#deskBpm { width: 80px; }
+#deskTrack { flex: 1; min-width: 0; }
+.unit { color: var(--muted); font-size: 12px; }
+@media (max-width: 600px) {
+  #nowPlaying { top: 56px; font-size: 12px; }
+  #desk { top: auto; bottom: 130px; right: 12px; max-height: 55%; }
+}
