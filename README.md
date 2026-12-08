@@ -22,7 +22,8 @@ The server reads these settings (called environment variables):
 | `TWITCH_CHANNEL` | Your Twitch channel name. Already set to `we_love_super`, so you can skip it | `we_love_super` |
 | `TWITCH_CLIENT_ID` | From your Twitch app (step 1 below) | `abc123...` |
 | `MAX_PLAYERS` | Room limit, default 100 | `100` |
-| `ALLOW_GUESTS` | `true` lets people join without Twitch. Off by default once `TWITCH_CLIENT_ID` is set | `false` |
+| `ALLOW_GUESTS` | Optional. Guests can join without Twitch unless this is `false` | `false` |
+| `TWITCH_CHANNEL_ID` | Optional. Your numeric Twitch ID, for 7TV and BTTV emotes. Found automatically, so you rarely need it | `123456789` |
 | `STREAM_URL` | The club's own copy of your stream, so it can play on the 3D screen (see "The 3D stream screen" below). Leave empty to use the Twitch player instead | `https://1-2-3-4.sslip.io` |
 | `TEST_DJ_NAME` | Testing only: a guest with this name becomes the DJ. Leave empty when live | |
 
@@ -75,6 +76,10 @@ To check that the stage and green room rules hold (start the server with `TEST_D
 node test/rules.js
 ```
 
+## Emotes
+
+The **+** button in the emote bar opens your channel's 7TV, FrankerFaceZ and BetterTTV emotes (plus each service's global ones), with search and recently used. They float over your head like the regular emotes, animated ones included. The list refreshes every 30 minutes.
+
 ## The light show
 
 The DJ gets a **Lights** button at the top. It opens the light desk:
@@ -82,7 +87,13 @@ The DJ gets a **Lights** button at the top. It opens the light desk:
 - **Look:** Rainbow, Crossfire (white lasers firing across the room), Laser fan (lasers from above the booth sweeping over the crowd), Liquid sky (a rippling laser sheet above everyone's heads), Color wash (the room in one color).
 - **Color:** tap a swatch or pick any color.
 - **Beam lights:** about 50 sharp beam lights on the trusses and three hanging rings. Shapes: Down, Fan, Pyramid (every beam meets on the dance floor), Sunburst (up and out into the ceiling), Chase. They have their own color, so you can run red lasers with white beams. The rings and their hanging light tubes glow in the beam color.
-- **Strobe** and **Drop**. Drop floods the room with the color, fires every laser, switches the beams between pyramid and sunburst, and strobes for 16 beats.
+- **Strobe**, **Build-up** and **Drop**. Drop floods the room with the color, fires every laser, switches the beams between pyramid and sunburst, and strobes for 16 beats. Build-up strobes faster and faster for 8 beats and then fires the drop by itself.
+- **More looks:** Tunnel, Scanner, Ceiling grid, Blackout, plus **Auto pilot**, which changes looks and beam shapes on its own with the beat.
+- **Second color** and color modes: one color, alternate on the beat, rainbow cycle, color chase down each row.
+- **Beam shapes** also include Circle, Wave and Random, and a **Tilt** slider leans the beams toward the stage or the back.
+- **Blinders** (a white blast into the crowd) and **Confetti**.
+- **Brightness** and **Haze** sliders.
+- **Scenes:** tap Save, then a number, to store the whole look. Tap the number later to bring it back. Scenes last until the server restarts.
 - **Speed** and **Tempo:** type the BPM, or tap "Tap on the beat" along with the music (4 taps sets the tempo, and each tap lines the lights up with the beat). Dances follow the same beat.
 - **Now playing:** text shown in a banner at the top for everyone.
 

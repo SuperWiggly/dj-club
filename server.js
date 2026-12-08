@@ -4,6 +4,7 @@ const http = require('http');
 const fs = require('fs');
 const path = require('path');
 const { WebSocketServer } = require('ws');
+const { loadEmotes } = require('./emotes');
 
 const PORT = Number(process.env.PORT) || 3000;
 const TWITCH_CLIENT_ID = process.env.TWITCH_CLIENT_ID || '';
@@ -11,10 +12,8 @@ const TWITCH_CHANNEL = (process.env.TWITCH_CHANNEL || 'we_love_super').toLowerCa
 const MAX_PLAYERS = Number(process.env.MAX_PLAYERS) || 100;
 // The club's own copy of the stream (an HLS address from the media server). Empty = Twitch overlay only.
 const STREAM_URL = process.env.STREAM_URL || '';
-// Guests (no Twitch login) are handy for testing. Off by default once a client ID is set.
-const ALLOW_GUESTS = process.env.ALLOW_GUESTS
-  ? process.env.ALLOW_GUESTS === 'true'
-  : !TWITCH_CLIENT_ID;
+// Anyone can join as a guest (no Twitch login). Set ALLOW_GUESTS=false to require Twitch.
+const ALLOW_GUESTS = process.env.ALLOW_GUESTS ? process.env.ALLOW_GUESTS === 'true' : true; // on unless set to false
 
 const TICK_MS = 100; // how often positions are sent out (10 times a second)
 const ROOM = { minX: -20, maxX: 20, minZ: -9, maxZ: 21 }; // walkable floor
@@ -23,8 +22,9 @@ const VIP = { minX: 3, maxX: 13.5, minZ: -15.5, maxZ: -10.8 }; // green room beh
 const DOOR = { minX: 7.4, maxX: 8.6, minZ: -11, maxZ: -8.9 }; // doorway from the club into the green room
 const DANCES = ['none', 'bounce', 'spin', 'sway', 'jump'];
 const EMOTES = ['🔥', '❤️', '🙌', '😂', '🎉', '💯', '👏', '🕺'];
-const LOOKS = ['rainbow', 'crossfire', 'sweep', 'sky', 'wash'];
-const BEAM_SHAPES = ['off', 'down', 'fan', 'pyramid', 'sunburst', 'chase'];
+const LOOKS = ['rainbow', 'crossfire', 'sweep', 'sky', 'wash', 'tunnel', 'scanner', 'grid', 'blackout'];
+const COLOR_MODES = ['single', 'alternate', 'rainbow', 'chase'];
+const BEAM_SHAPES = ['off', 'down', 'fan', 'pyramid', 'sunburst', 'chase', 'circle', 'wave', 'random'];
 
 // The light show everyone sees. The DJ (and anyone the DJ makes a light operator) changes it.
 const lights = {
@@ -33,8 +33,16 @@ const lights = {
   bpm: 124, beatAt: Date.now(), // when beat 0 happened, so everyone's lights pulse together
   drop: 0, // time the last drop started
   track: '', // "now playing" text
+  color2: '#29e7ff', colorMode: 'single', // second color for alternate / chase
+  auto: false, // auto pilot: looks and beam shapes change on their own
+  tilt: 0, // beam tilt, -1 (toward the stage) .. 1 (toward the back)
+  master: 1, haze: 0.5, // overall brightness and how thick the haze is
+  blinder: 0, buildup: 0, confetti: 0, // when each effect button was last pressed
+  scenes: [null, null, null, null, null, null, null, null], // saved looks
 };
 const HEX = /^#[0-9a-f]{6}$/i;
+const SCENE_KEYS = ['look', 'color', 'color2', 'colorMode', 'strobe', 'speed', 'beams', 'beamColor', 'auto', 'tilt', 'master', 'haze'];
+const unit = (v, lo, hi) => Number.isFinite(v) && v >= lo && v <= hi;
 
 const MIME = {
   '.html': 'text/html; charset=utf-8',
@@ -63,6 +71,7 @@ const server = http.createServer((req, res) => {
       door: DOOR,
     });
   }
+  if (url.pathname === '/emotes.json') return sendJson(res, { emotes: extEmotes });
   if (url.pathname === '/health') return sendJson(res, { ok: true, players: players.size });
 
   const file = path.normalize(path.join(PUBLIC_DIR, url.pathname === '/' ? 'index.html' : url.pathname));
@@ -107,6 +116,26 @@ async function whoIs(token) {
   tokenCache.set(token, who);
   return who;
 }
+
+// ---- 7TV / FrankerFaceZ / BetterTTV emotes for the channel ----
+let extEmotes = [];
+let extNames = new Set();
+async function refreshEmotes() {
+  try {
+    const r = process.env.TEST_EMOTES_JSON
+      ? { list: JSON.parse(fs.readFileSync(process.env.TEST_EMOTES_JSON, 'utf8')), counts: {} } // testing only
+      : await loadEmotes(TWITCH_CHANNEL, process.env.TWITCH_CHANNEL_ID);
+    if (r.list.length || !extEmotes.length) { // a failed refresh keeps the emotes we already have
+      extEmotes = r.list;
+      extNames = new Set(r.list.map((e) => e.n));
+    }
+    console.log(`Emotes loaded: ${extEmotes.length} (channel ${r.counts.channel ?? '?'}, global ${r.counts.global ?? '?'})`);
+  } catch (err) {
+    console.log('Could not load 7TV/FFZ/BTTV emotes:', err.message);
+  }
+}
+refreshEmotes();
+setInterval(refreshEmotes, 30 * 60 * 1000);
 
 // ---- Club state ----
 const players = new Map(); // id -> player
@@ -201,7 +230,7 @@ wss.on('connection', (ws) => {
     } else if (m.t === 'dance' && DANCES.includes(m.d)) {
       player.dance = m.d;
       broadcast({ t: 'dance', id: player.id, d: m.d });
-    } else if (m.t === 'emote' && EMOTES.includes(m.e)) {
+    } else if (m.t === 'emote' && typeof m.e === 'string' && (EMOTES.includes(m.e) || extNames.has(m.e))) {
       const now = Date.now();
       if (now - (player.lastEmote || 0) < 300) return;
       player.lastEmote = now;
@@ -225,6 +254,23 @@ wss.on('connection', (ws) => {
         lights.bpm = bpm;
       }
       if (m.drop) lights.drop = now;
+      if (typeof m.color2 === 'string' && HEX.test(m.color2)) lights.color2 = m.color2.toLowerCase();
+      if (COLOR_MODES.includes(m.colorMode)) lights.colorMode = m.colorMode;
+      if (typeof m.auto === 'boolean') lights.auto = m.auto;
+      if (unit(m.tilt, -1, 1)) lights.tilt = Math.round(m.tilt * 100) / 100;
+      if (unit(m.master, 0, 1)) lights.master = Math.round(m.master * 100) / 100;
+      if (unit(m.haze, 0, 1)) lights.haze = Math.round(m.haze * 100) / 100;
+      if (m.blinder) lights.blinder = now;
+      if (m.confetti) lights.confetti = now;
+      if (m.buildup) {
+        // 8 beats of rising strobe, then the drop fires by itself.
+        lights.buildup = now;
+        lights.drop = now + (8 * 60000) / lights.bpm;
+      }
+      if (Number.isInteger(m.saveScene) && m.saveScene >= 0 && m.saveScene < 8) {
+        lights.scenes[m.saveScene] = Object.fromEntries(SCENE_KEYS.map((k) => [k, lights[k]]));
+      }
+      if (Number.isInteger(m.recallScene) && lights.scenes[m.recallScene]) Object.assign(lights, lights.scenes[m.recallScene]);
       if (typeof m.track === 'string') lights.track = m.track.replace(/[\u0000-\u001f]/g, '').trim().slice(0, 80);
       broadcast({ t: 'lights', now, lights });
     } else if (m.t === 'grant' && player.isDj && (m.perm === 'stage' || m.perm === 'vip' || m.perm === 'lights')) {
