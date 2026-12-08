@@ -9,18 +9,32 @@ const PORT = Number(process.env.PORT) || 3000;
 const TWITCH_CLIENT_ID = process.env.TWITCH_CLIENT_ID || '';
 const TWITCH_CHANNEL = (process.env.TWITCH_CHANNEL || 'we_love_super').toLowerCase();
 const MAX_PLAYERS = Number(process.env.MAX_PLAYERS) || 100;
+// The club's own copy of the stream (an HLS address from the media server). Empty = Twitch overlay only.
+const STREAM_URL = process.env.STREAM_URL || '';
 // Guests (no Twitch login) are handy for testing. Off by default once a client ID is set.
 const ALLOW_GUESTS = process.env.ALLOW_GUESTS
   ? process.env.ALLOW_GUESTS === 'true'
   : !TWITCH_CLIENT_ID;
 
 const TICK_MS = 100; // how often positions are sent out (10 times a second)
-const ROOM = { minX: -14, maxX: 14, minZ: -9, maxZ: 13 }; // walkable floor
+const ROOM = { minX: -20, maxX: 20, minZ: -9, maxZ: 21 }; // walkable floor
 const STAGE = { minX: -5, maxX: 5, minZ: -9, maxZ: -5 }; // the DJ and invited guests only
 const VIP = { minX: 3, maxX: 13.5, minZ: -15.5, maxZ: -10.8 }; // green room behind the back wall
 const DOOR = { minX: 7.4, maxX: 8.6, minZ: -11, maxZ: -8.9 }; // doorway from the club into the green room
 const DANCES = ['none', 'bounce', 'spin', 'sway', 'jump'];
 const EMOTES = ['🔥', '❤️', '🙌', '😂', '🎉', '💯', '👏', '🕺'];
+const LOOKS = ['rainbow', 'crossfire', 'sweep', 'sky', 'wash'];
+const BEAM_SHAPES = ['off', 'down', 'fan', 'pyramid', 'sunburst', 'chase'];
+
+// The light show everyone sees. The DJ (and anyone the DJ makes a light operator) changes it.
+const lights = {
+  look: 'rainbow', color: '#ff2bd6', strobe: false, speed: 1,
+  beams: 'fan', beamColor: '#ffffff', // the beam lights and rings have their own shape and color
+  bpm: 124, beatAt: Date.now(), // when beat 0 happened, so everyone's lights pulse together
+  drop: 0, // time the last drop started
+  track: '', // "now playing" text
+};
+const HEX = /^#[0-9a-f]{6}$/i;
 
 const MIME = {
   '.html': 'text/html; charset=utf-8',
@@ -38,6 +52,7 @@ const server = http.createServer((req, res) => {
     return sendJson(res, {
       clientId: TWITCH_CLIENT_ID,
       channel: TWITCH_CHANNEL,
+      streamUrl: STREAM_URL,
       allowGuests: ALLOW_GUESTS,
       maxPlayers: MAX_PLAYERS,
       dances: DANCES,
@@ -109,7 +124,7 @@ function canStand(x, z, p) {
 }
 
 function publicInfo(p) {
-  return { id: p.id, name: p.name, isDj: p.isDj, stage: p.stage, vip: p.vip, x: p.x, z: p.z, ry: p.ry, dance: p.dance };
+  return { id: p.id, name: p.name, isDj: p.isDj, stage: p.stage, vip: p.vip, lights: p.lights, x: p.x, z: p.z, ry: p.ry, dance: p.dance };
 }
 
 function broadcast(msg, except) {
@@ -161,14 +176,14 @@ wss.on('connection', (ws) => {
       const isDj = testDj || (!!login && login === TWITCH_CHANNEL);
       player = {
         id: nextId++, ws, login, name, isDj,
-        stage: isDj, vip: isDj,
+        stage: isDj, vip: isDj, lights: isDj,
         x: isDj ? 0 : (Math.random() - 0.5) * 16,
         z: isDj ? -7 : 4 + Math.random() * 7,
         ry: isDj ? 0 : Math.PI, dance: 'none', moved: true,
       };
       players.set(player.id, player);
       clearTimeout(helloTimeout);
-      ws.send(JSON.stringify({ t: 'welcome', you: publicInfo(player), players: [...players.values()].map(publicInfo) }));
+      ws.send(JSON.stringify({ t: 'welcome', now: Date.now(), lights, you: publicInfo(player), players: [...players.values()].map(publicInfo) }));
       broadcast({ t: 'join', p: publicInfo(player) }, player);
       return;
     }
@@ -191,12 +206,33 @@ wss.on('connection', (ws) => {
       if (now - (player.lastEmote || 0) < 300) return;
       player.lastEmote = now;
       broadcast({ t: 'emote', id: player.id, e: m.e });
-    } else if (m.t === 'grant' && player.isDj && (m.perm === 'stage' || m.perm === 'vip')) {
-      // The DJ invites someone on stage / into the green room, or takes it back.
+    } else if (m.t === 'lights' && player.lights) {
+      // Light console. Only fields that make sense are taken; everyone gets the new state.
+      const now = Date.now();
+      if (now - (player.lastLights || 0) < 80) return;
+      player.lastLights = now;
+      if (LOOKS.includes(m.look)) lights.look = m.look;
+      if (typeof m.color === 'string' && HEX.test(m.color)) lights.color = m.color.toLowerCase();
+      if (typeof m.strobe === 'boolean') lights.strobe = m.strobe;
+      if (BEAM_SHAPES.includes(m.beams)) lights.beams = m.beams;
+      if (typeof m.beamColor === 'string' && HEX.test(m.beamColor)) lights.beamColor = m.beamColor.toLowerCase();
+      if ([0.5, 1, 2].includes(m.speed)) lights.speed = m.speed;
+      if (Number.isFinite(m.bpm) && m.bpm >= 60 && m.bpm <= 200) {
+        const bpm = Math.round(m.bpm * 10) / 10;
+        // Keep the lights mid-beat where they are when only the tempo changes, so nothing jumps.
+        const into = (((now - lights.beatAt) / 60000) * lights.bpm) % 1;
+        lights.beatAt = m.beat ? now : now - (into * 60000) / bpm; // a "tap" means a beat lands right now
+        lights.bpm = bpm;
+      }
+      if (m.drop) lights.drop = now;
+      if (typeof m.track === 'string') lights.track = m.track.replace(/[\u0000-\u001f]/g, '').trim().slice(0, 80);
+      broadcast({ t: 'lights', now, lights });
+    } else if (m.t === 'grant' && player.isDj && (m.perm === 'stage' || m.perm === 'vip' || m.perm === 'lights')) {
+      // The DJ invites someone on stage / into the green room / onto the light desk, or takes it back.
       const target = players.get(m.id);
       if (!target || target.isDj) return;
       target[m.perm] = !!m.on;
-      broadcast({ t: 'perms', id: target.id, stage: target.stage, vip: target.vip, perm: m.perm, on: !!m.on });
+      broadcast({ t: 'perms', id: target.id, stage: target.stage, vip: target.vip, lights: target.lights, perm: m.perm, on: !!m.on });
       if (!canStand(target.x, target.z, target)) {
         // Walk them back out to the dance floor.
         target.x = (Math.random() - 0.5) * 8;
