@@ -40,6 +40,13 @@
     <div id="help">WASD / arrows or tap the floor to walk · drag to look around · 1-5 dance · Q-I emotes</div>
     <div id="joystick"><div id="stick"></div></div>
 
+    <!-- 7TV / FrankerFaceZ / BetterTTV emotes -->
+    <div id="emotePicker" class="panel" hidden>
+      <div class="panel-head"><span>Emotes</span><button id="emoteClose" class="x" aria-label="Close">✕</button></div>
+      <input id="emoteSearch" placeholder="Search emotes" autocomplete="off" />
+      <div id="emoteGrid"></div>
+    </div>
+
     <!-- DJ only: options for the person you tapped -->
     <div id="djMenu" class="panel" hidden>
       <div class="panel-head"><span id="djName"></span><button id="djClose" class="x" aria-label="Close">✕</button></div>
@@ -51,18 +58,32 @@
     <!-- DJ and light operators: the light desk -->
     <div id="desk" class="panel" hidden>
       <div class="panel-head"><span>Light desk</span><button id="deskClose" class="x" aria-label="Close">✕</button></div>
+      <div class="desk-label">Scenes</div>
+      <div id="deskScenes" class="desk-row"><button id="deskSave" class="desk-btn">Save</button></div>
       <div class="desk-label">Look</div>
       <div id="deskLooks" class="desk-row"></div>
+      <div class="desk-row"><button id="deskAuto" class="desk-btn wide">Auto pilot</button></div>
       <div class="desk-label">Color</div>
       <div id="deskColors" class="desk-row"><input id="deskPicker" type="color" title="Pick any color" /></div>
+      <div class="desk-label">Second color</div>
+      <div id="deskColors2" class="desk-row"></div>
+      <div id="deskModes" class="desk-row"></div>
       <div class="desk-label">Beam lights</div>
       <div id="deskBeams" class="desk-row"></div>
       <div class="desk-label">Beam color</div>
       <div id="deskBeamColors" class="desk-row"></div>
+      <label class="desk-slider">Tilt <span>stage</span><input id="deskTilt" type="range" min="-100" max="100" value="0" /><span>back</span></label>
       <div class="desk-row big">
         <button id="deskStrobe" class="desk-btn">Strobe</button>
+        <button id="deskBuild" class="desk-btn">Build-up</button>
         <button id="deskDrop" class="desk-btn drop">Drop</button>
       </div>
+      <div class="desk-row big">
+        <button id="deskBlinder" class="desk-btn">Blinders</button>
+        <button id="deskConfetti" class="desk-btn">Confetti</button>
+      </div>
+      <label class="desk-slider">Brightness<input id="deskMaster" type="range" min="0" max="100" value="100" /></label>
+      <label class="desk-slider">Haze<input id="deskHaze" type="range" min="0" max="100" value="50" /></label>
       <div class="desk-label">Speed</div>
       <div id="deskSpeed" class="desk-row"></div>
       <div class="desk-label">Tempo</div>
